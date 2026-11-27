@@ -1,4 +1,3 @@
-
 from kfp import dsl
 from kfp import compiler
 from kfp.dsl import Input, Output, Dataset, Model, Metrics
@@ -11,13 +10,14 @@ def load_data(dataset_out: Output[Dataset]):
     iris = load_iris(as_frame=True)
     iris.frame.to_csv(dataset_out.path, index=False)
 
-# Step 2: Train model and log accuracy metric to Kubeflow UI
+# Step 2: Train model and save as model.joblib for KServe
 @dsl.component(base_image="python:3.10", packages_to_install=["scikit-learn", "pandas", "joblib"])
 def train_model(
     dataset_in: Input[Dataset],
     model_out: Output[Model],
     metrics_out: Output[Metrics]
 ):
+    import os
     import pandas as pd
     import joblib
     from sklearn.ensemble import RandomForestClassifier
@@ -35,23 +35,73 @@ def train_model(
     acc = accuracy_score(y_test, clf.predict(X_test))
     metrics_out.log_metric("accuracy", float(acc))
 
-    # Saves model artifact to SeaweedFS object storage
-    joblib.dump(clf, model_out.path)
+    # KServe sklearnserver requires model.joblib inside the storageUri directory
+    os.makedirs(model_out.path, exist_ok=True)
+    joblib.dump(clf, os.path.join(model_out.path, "model.joblib"))
 
-# Step 3: Verify & simulate model deployment
-@dsl.component(base_image="python:3.10", packages_to_install=["joblib", "scikit-learn"])
+# Step 3: Deploy real KServe InferenceService on Kubernetes
+@dsl.component(base_image="python:3.10", packages_to_install=["kubernetes"])
 def deploy_model(trained_model: Input[Model]):
-    import joblib
+    from kubernetes import client, config
+    from kubernetes.client.rest import ApiException
 
-    model = joblib.load(trained_model.path)
-    sample_prediction = model.predict([[5.1, 3.5, 1.4, 0.2]])
-    print(f"Model loaded from: {trained_model.uri}")
-    print(f"Deployment smoke-test prediction: {sample_prediction[0]}")
+    config.load_incluster_config()
+    api = client.CustomObjectsApi()
 
-# Connect steps into a pipeline DAG
+    namespace = "kubeflow"
+    name = "iris-classifier"
+
+    isvc_manifest = {
+        "apiVersion": "serving.kserve.io/v1beta1",
+        "kind": "InferenceService",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+        },
+        "spec": {
+            "predictor": {
+                "serviceAccountName": "kserve-sa",
+                "model": {
+                    "modelFormat": {"name": "sklearn"},
+                    "storageUri": trained_model.uri,
+                }
+            }
+        }
+    }
+
+    try:
+        api.get_namespaced_custom_object(
+            group="serving.kserve.io",
+            version="v1beta1",
+            namespace=namespace,
+            plural="inferenceservices",
+            name=name
+        )
+        api.patch_namespaced_custom_object(
+            group="serving.kserve.io",
+            version="v1beta1",
+            namespace=namespace,
+            plural="inferenceservices",
+            name=name,
+            body=isvc_manifest
+        )
+        print(f"Updated live KServe InferenceService '{name}' with URI: {trained_model.uri}")
+    except ApiException as e:
+        if e.status == 404:
+            api.create_namespaced_custom_object(
+                group="serving.kserve.io",
+                version="v1beta1",
+                namespace=namespace,
+                plural="inferenceservices",
+                body=isvc_manifest
+            )
+            print(f"Created live KServe InferenceService '{name}' with URI: {trained_model.uri}")
+        else:
+            raise
+
 @dsl.pipeline(
     name="iris-ci-cd-pipeline",
-    description="End-to-end training and deployment pipeline triggered via GitHub Actions"
+    description="Trains Scikit-Learn model and deploys live KServe InferenceService"
 )
 def ml_pipeline():
     data_task = load_data()
@@ -63,6 +113,3 @@ if __name__ == "__main__":
         pipeline_func=ml_pipeline,
         package_path="pipeline.yaml"
     )
-    print("Compiled pipeline.yaml successfully!")
-
-# Trigger CI/CD

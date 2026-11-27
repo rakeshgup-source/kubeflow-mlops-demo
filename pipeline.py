@@ -63,7 +63,7 @@ def deploy_model(trained_model: Input[Model]):
                 "serviceAccountName": "kserve-sa",
                 "model": {
                     "modelFormat": {"name": "sklearn"},
-                    "storageUri": trained_model.uri,
+                    "storageUri": trained_model.uri.replace("minio://", "s3://"),
                 }
             }
         }

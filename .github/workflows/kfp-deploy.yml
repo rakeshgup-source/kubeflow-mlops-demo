@@ -1,0 +1,39 @@
+
+cat << 'EOF' > .github/workflows/kfp-deploy.yml
+name: Build and Deploy Kubeflow Pipeline
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  compile-and-run:
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python environment & KFP SDK
+        run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install --upgrade pip
+          pip install kfp
+
+      - name: Compile Pipeline (CI Check)
+        run: |
+          source .venv/bin/activate
+          python pipeline.py
+
+      - name: Submit Pipeline to Local Kubeflow (CD)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        env:
+          KUBEFLOW_HOST: ${{ secrets.KUBEFLOW_HOST || 'http://localhost:8080' }}
+        run: |
+          source .venv/bin/activate
+          python submit_pipeline.py
+EOF
+
